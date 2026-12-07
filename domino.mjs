@@ -1,23 +1,25 @@
 import {readFileSync} from 'node:fs';
 import {projectionTables,tailTables,leftTurn,searchGeometry} from './min2phase.mjs';
 import {buildDistances} from './projection.mjs';
-let core, root, result, info;
-function init(){
-  const {moveFlip,moveTwist,sliceMove,edgeClass,twistInFrame,representatives}=projectionTables();
-  const {bucketStarts,suffixKeys,suffixPaths,suffixFrames,SymMove,SymMult,SymMultInv,moveCube}=tailTables();
+let core, root, result, info, distances;
+export function prepareDomino(){
+  if(core)return distances;
+  const {moveFlip,moveTwist,sliceMove,edgeClass,twistInFrame,representatives,stabilizers}=projectionTables();
+  const {bucketStarts,bucketKeys,suffixPaths,suffixFrames,SymMove,SymMult,SymMultInv,moveCube}=tailTables();
   core=new WebAssembly.Instance(new WebAssembly.Module(readFileSync(new URL('./domino.wasm',import.meta.url))),{}).exports;
   let top=65536;
   function alloc(n){const p=top;top+=Math.ceil(n/16)*16;return p;}
   const n=representatives.length*2187,p=alloc(n);
   const arrays=[edgeClass,twistInFrame,moveTwist,moveFlip,Uint16Array.from(sliceMove),
-    bucketStarts,suffixKeys,suffixPaths,suffixFrames];
+    bucketStarts,bucketKeys,suffixPaths,suffixFrames];
   const offsets=arrays.map(a=>alloc(a.byteLength));
   const sy=alloc(256),mp=alloc(16*324*2),mv=alloc(18*32),ch=alloc((5832+104976)*32),sp=alloc((1<<21)*8),r=alloc(32),pa=alloc(32),re=alloc(48);
   const ma=alloc(4096*2),rv=alloc(2048*2),tr=alloc(128*2),mi=alloc(64);
+  const st=alloc(stabilizers.length*2), mult=alloc(256);
   core.memory.grow(Math.ceil(top/65536));
   const mem=core.memory.buffer,bytes=new Uint8Array(mem);
   for(let i=0;i<arrays.length;i++)bytes.set(new Uint8Array(arrays[i].buffer,arrays[i].byteOffset,arrays[i].byteLength),offsets[i]);
-  buildDistances(11,new Uint8Array(mem,p,n));
+  distances=buildDistances(9,new Uint8Array(mem,p,n));
   for(let i=0;i<16;i++)for(let j=0;j<16;j++)bytes[sy+i*16+j]=SymMult[i][SymMultInv[0][j]];
   const mapping=new Uint16Array(mem,mp,16*324);
   for(let f=0;f<16;f++)for(let i=0;i<324;i++)mapping[f*324+i]=SymMove[f][i%18]+18*SymMove[f][i/18|0];
@@ -29,8 +31,12 @@ function init(){
   const flip=new Uint16Array(mem,rv,2048),trit=new Uint16Array(mem,tr,128);
   for(let i=0;i<2048;i++){let x=0;for(let j=0;j<11;j++)x=2*x+((i>>j)&1);flip[i]=x;}
   for(let i=0;i<128;i++){let x=0;for(let j=0;j<7;j++)x=3*x+((i>>j)&1);trit[i]=x;}
+  new Uint16Array(mem,st,stabilizers.length).set(stabilizers);
+  for(let f=0;f<16;f++)bytes.set(SymMult[f],mult+16*f);
+  core.symmetrySetup(st,mult);
   core.middleSetup(ma,rv,tr,mi);
   core.prepare();
+  return distances;
 }
 function premoves(base,depth){
   const frames=[{c:base,pre:[]}];
@@ -49,7 +55,7 @@ function premoves(base,depth){
   extend(base,[],12);return frames;
 }
 export function polish(cube,engine,incumbent,budget,preLimit=2,start=10){
-  if(!core)init();
+  if(!core)prepareDomino();
   const {urfMove}=projectionTables();
   const frames=engine.urfCubieCube.map(c=>premoves(c,preLimit));
   let best=incumbent, spent=0;
@@ -75,20 +81,33 @@ export function polish(cube,engine,incumbent,budget,preLimit=2,start=10){
   return best;
 }
 
-export function centered(cube,engine,best,budget,schedule){
- if(!core)init();
+export function classic(cube,engine,best,budget,schedule){
+ const allowance=budget;
+ if(!core)prepareDomino();
  const {urfMove}=projectionTables();
- for(const [a,b] of schedule){
+ let calls=6*schedule.reduce((sum,split)=>sum+(split[2]??1),0);
+ for(const [a,b,weight=1] of schedule){
   for(let f=0;f<6;f++){
    const c=engine.urfCubieCube[f];root.set(c.ca);root.set(c.ea,16);
-   core.middle(a,b,best.length,Math.ceil(budget/(schedule.length*6)));
+   const cost=core.middle(a,b,best.length,Math.max(1,Math.floor(budget*weight/calls)));
+   budget-=Math.min(budget,cost);calls-=weight;
+   engine.centerWork=allowance-budget;
    if(info[0]>=0){
      let path=Array.from(result.slice(0,info[0]),m=>urfMove[f][m]);
      if(f>=3)path.reverse();
      if(!cube.clone().apply(path).isSolved())throw Error('middle replay');
      best=path;
+     if(best.length<=16)return best;
    }
   }
  }
  return best;
+}
+
+// Search a whole phase-one subtree and join every hit to the subgroup ball
+// without unpacking the seven suffix turns on the JS side.
+export function finishInDomino(c,depth,bound,lastPre,budget) {
+  root.set(c.ca);root.set(c.ea,16);
+  const used=core.run(c.getTwst(),c.getFlip(),c.getSlice(),depth,bound,lastPre,budget);
+  return {used, path:info[0]<0?null:Array.from(result.subarray(0,info[0])), flip:info[1]};
 }

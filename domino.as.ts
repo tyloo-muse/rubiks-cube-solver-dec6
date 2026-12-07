@@ -77,13 +77,13 @@ function appendReduced(tmp:usize, n:i32, m:i32):i32 {
   }
   store<u8>(tmp+n,m);return n+1;
 }
-function record(c:v128,e:v128,d:i32,s:u32,frame:i32,lastPre:i32):void{
+function record(c:v128,e:v128,d:i32,s:u32,frame:i32,lastPre:i32,size:i32):void{
   let word=load<u32>(slot(cubieHash(c,e))+4);
   if(!word)return;
   const tmp=mids+32;
   memory.copy(tmp,path,d);
   let n=d;
-  for(let i=0;i<7;i++){
+  for(let i=0;i<size;i++){
     const m=i32(load<u16>(mapping+(frame*324+s%18)*2))%18;
     n=appendReduced(tmp,n,m);s/=18;
   }
@@ -94,6 +94,12 @@ function record(c:v128,e:v128,d:i32,s:u32,frame:i32,lastPre:i32):void{
     n=appendReduced(tmp,n,inverse);
     x=cm(x,v128.load(mv));y=em(y,v128.load(mv+16));
   }
+  // Reduce across the second join as well, including commuting opposite turns.
+  for (let i=outer-1;i>=0;i--) {
+    let m=i32(load<u8>(mids+i));
+    if (i==outer-1 && lastPre) m+=2-2*(m%3);
+    n=appendReduced(tmp,n,m);
+  }
   // Hash fingerprints are only an index. Check every hit on the full cube.
   if(n>=best || i64x2.extract_lane(x,0)!=0x0706050403020100 ||
      i64x2.extract_lane(y,0)!=0x0706050403020100 ||
@@ -101,17 +107,46 @@ function record(c:v128,e:v128,d:i32,s:u32,frame:i32,lastPre:i32):void{
   best=n;found=n;flipPre=lastPre;
   memory.copy(result,tmp,n);
 }
-function visit(t:i32,f:i32,sl:i32,left:i32,last:i32,d:i32,c:v128,e:v128,key:u32,ef:u32):void{
-  if(++nodes>limit)return;
-  if(left==7){
-    const bucket=((key^(key>>16))*0x9e3779b1)>>>9;
+let stabilizers:usize, products:usize;
+export function symmetrySetup(st:usize, mult:usize):void {
+  stabilizers=st;products=mult;
+}
+// A symmetric edge representative can have several valid coordinate frames.
+// Try each corresponding suffix orbit and validate the exact cubies on a hit.
+function lookup(c:v128,e:v128,key:u32,edgeFrame:u32,last:i32,d:i32):void {
+    let bucket=((key^(key>>16))*0x9e3779b1)>>>11;
+    while(true){
+      const stored=load<u32>(keys+bucket*4);
+      if(stored==key)break;
+      if(!stored)return;
+      bucket=(bucket+1)&MASK;
+    }
     const end=load<u32>(starts+(bucket+1)*4);
     for(let i=load<u32>(starts+bucket*4);i<end;i++){
-      nodes++;
-      if(load<u32>(keys+i*4)!=key)continue;
-      const w=load<u32>(codes+i*4);if(w<FULL)continue;
-      const frame=u32(load<u8>(sym+(ef&15)*16+load<u8>(frames+i)));
+      if(++nodes>limit)return;
+
+      const w=load<u32>(codes+i*4);
+      const frame=u32(load<u8>(sym+edgeFrame*16+load<u8>(frames+i)));
       const off=mapping+frame*648;
+      // Shorter suffixes in the same bucket cover the shallower splits.
+      // Their leading base-18 digit is a length marker.
+      if(w<FULL){
+        let code=w, size=0, cc=c, ee=e, first=-1, packed:u32=0, place:u32=1;
+        while(code>1){
+          const digit=code%18, turn=i32(load<u16>(off+digit*2))%18;
+          if(size==0)first=turn/3;
+          const mv=turns+turn*32;
+          cc=cm(cc,v128.load(mv));ee=em(ee,v128.load(mv+16));
+          packed+=digit*place;place*=18;code/=18;size++;
+        }
+        if(first==last)continue;
+        record(cc,ee,d,packed,frame,0,size);
+        if(pre>=0){
+          const mv=turns+(pre/3*3+1)*32;
+          record(cm(v128.load(mv),cc),em(v128.load(mv+16),ee),d,packed,frame,1,size);
+        }
+        continue;
+      }
       const s=w-FULL, a=u32(load<u16>(off+(s%324)*2));
       if(i32((a%18)/3)==last)continue;
       const b=u32(load<u16>(off+(s/324%324)*2));
@@ -119,11 +154,25 @@ function visit(t:i32,f:i32,sl:i32,left:i32,last:i32,d:i32,c:v128,e:v128,key:u32,
       const u=u32(load<u16>(off+(hi%324)*2))+324*(u32(load<u16>(off+(hi/324)*2))%18);
       const p=chunks+(5832+a+324*b)*32,q=chunks+u*32;
       const cc=cm(cm(c,v128.load(p)),v128.load(q)),ee=em(em(e,v128.load(p+16)),v128.load(q+16));
-      record(cc,ee,d,s,frame,0);
+      record(cc,ee,d,s,frame,0,7);
       if(pre>=0){
         const m=turns+(pre/3*3+1)*32;
-        record(cm(v128.load(m),cc),em(v128.load(m+16),ee),d,s,frame,1);
+        record(cm(v128.load(m),cc),em(v128.load(m+16),ee),d,s,frame,1,7);
       }
+    }
+}
+function visit(t:i32,f:i32,sl:i32,left:i32,last:i32,d:i32,c:v128,e:v128,key:u32,ef:u32):void{
+  if(++nodes>limit)return;
+  if(left==7){
+    const row=ef>>4, t0=key-row*2187, base=ef&15;
+    lookup(c,e,key,base,last,d);
+    let mask=u32(load<u16>(stabilizers+row*2)) & ~1;
+    while(mask && nodes<limit){
+      const frame=ctz(mask);
+      const key2=row*2187+u32(load<u16>(ts+(t0*16+frame)*2));
+      const edgeFrame=u32(load<u8>(products+base*16+frame));
+      lookup(c,e,key2,edgeFrame,last,d);
+      mask &= mask-1;
     }
     return;
   }
@@ -145,7 +194,7 @@ function visit(t:i32,f:i32,sl:i32,left:i32,last:i32,d:i32,c:v128,e:v128,key:u32,
   }
 }
 export function run(t:i32,f:i32,sl:i32,depth:i32,bound:i32,lastPre:i32,cap:i32):i32{
-  best=bound;found=-1;pre=lastPre;nodes=0;limit=cap;
+  outer=0;best=bound;found=-1;pre=lastPre;nodes=0;limit=cap;
   const cl=load<u32>(ec+((sl<<11)+f)*4),k=(cl>>4)*2187+u32(load<u16>(ts+((t<<4)+(cl&15))*2));
   if(i32(load<u8>(dist+k))<=depth)visit(t,f,sl,depth,12,0,v128.load(root),v128.load(root+16),k,cl);
   store<i32>(result+32,found);store<i32>(result+36,flipPre);
@@ -166,16 +215,10 @@ function leftDFS(c:v128,e:v128,n:i32,last:i32,lastMove:i32):void{
     const t=i32(load<u16>(trits+a*2))+2*i32(load<u16>(trits+b*2));
     const f=i32(load<u16>(rev+raw*2)),sl=i32(load<u16>(masks+mask*2));
     const cl=load<u32>(ec+((sl<<11)+f)*4),k=(cl>>4)*2187+u32(load<u16>(ts+((t<<4)+(cl&15))*2));
-    const old=found;
+
     pre=lastMove;
-    if(i32(load<u8>(dist+k))<=requested)visit(t,f,sl,requested,12,0,c,e,k,cl);
-    if(found!=old){
-      for(let i=0;i<outer;i++){
-        let m=i32(load<u8>(mids+outer-1-i));
-        if(!i && flipPre)m+=2-2*(m%3);
-        store<u8>(result+found+i,m);
-      }
-    }
+    const h=i32(load<u8>(dist+k));
+    if(h<=requested)visit(t,f,sl,requested,12,0,c,e,k,cl);
     return;
   }
   for(let m=0;m<18;m++){
@@ -189,8 +232,31 @@ function leftDFS(c:v128,e:v128,n:i32,last:i32,lastMove:i32):void{
   }
 }
 export function middle(outerDepth:i32,rightDepth:i32,bound:i32,cap:i32):i32{
-  outer=outerDepth;requested=rightDepth;best=bound-outer;found=-1;nodes=0;limit=cap;
-  leftDFS(v128.load(root),v128.load(root+16),outer,12,-1);
-  store<i32>(result+32,found<0?-1:found+outer);
+  outer=outerDepth;requested=rightDepth;best=bound;found=-1;nodes=0;limit=cap;
+  if(outer==1){
+    // Only the four side-face quarter turns are distinct at the subgroup join.
+    const c=v128.load(root),e=v128.load(root+16);
+    let remaining=4;
+    for(let m=3;m<18;m+=3){
+      if(m==9)continue;
+      limit=nodes+(cap-nodes)/remaining--;
+      store<u8>(mids,m);
+      const mv=turns+m*32;
+      leftDFS(cm(v128.load(mv),c),em(v128.load(mv+16),e),0,m/3,m);
+    }
+  }else if(outer<5){
+    leftDFS(v128.load(root),v128.load(root+16),outer,12,-1);
+  }else{
+    // Give each possible first move a share, returning unused work to the
+    // remaining branches. A short budget still visits all faces and powers.
+    const c=v128.load(root),e=v128.load(root+16);
+    for(let m=0;m<18 && nodes<cap;m++){
+      limit=nodes+(cap-nodes)/(18-m);
+      const mv=turns+m*32;
+      store<u8>(mids,m);
+      leftDFS(cm(v128.load(mv),c),em(v128.load(mv+16),e),outer-1,m/3,m);
+    }
+  }
+  store<i32>(result+32,found);
   return nodes+1;
 }

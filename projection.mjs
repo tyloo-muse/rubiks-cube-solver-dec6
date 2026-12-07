@@ -1,4 +1,4 @@
-import { projectionTables } from './min2phase.mjs';
+import { projectionTables, tailTables } from './min2phase.mjs';
 
 // Distances to the domino subgroup. Reduce edge flip and slice membership
 // by 16 symmetries, and store the corner twist in the representative frame.
@@ -25,9 +25,26 @@ export function buildDistances(limit = 11, storage) {
     }
   }
   const frontier = new Uint16Array(stride);
+  // The suffix index enumerates all paths ending with the representative R
+  // quarter turn. Its symmetry orbit covers every non-subgroup final turn.
+  // Seed seven BFS layers directly and expand from that boundary only.
   let active = new Uint8Array(count);
-  active[1] = 1;
-  for (let depth = 0; depth < limit; depth++) {
+  const {suffixPaths,suffixKeys}=tailTables();
+  const powers=Array.from({length:8},(_,i)=>18**i);
+  for(let i=0;i<suffixPaths.length;i++) {
+    const key=suffixKeys[i], code=suffixPaths[i];
+    let depth=7;
+    while(code<powers[depth])depth--;
+    if(depth>limit || distances[key]<=depth)continue;
+    distances[key]=depth;
+    const row=Math.floor(key/stride), t=key-row*stride;
+    active[row]=1;
+    for(let mask=stabilizers[row]&~1;mask;mask&=mask-1) {
+      const frame=31-Math.clz32(mask&-mask);
+      distances[row*stride+twistInFrame[t*16+frame]]=depth;
+    }
+  }
+  for (let depth = 7; depth < limit; depth++) {
     if (depth >= 9) {
       // Late BFS layers are dense. Pull from known neighbours, removing
       // each newly reached twist from this row's remaining candidates.

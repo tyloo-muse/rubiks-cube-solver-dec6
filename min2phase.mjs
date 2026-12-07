@@ -648,7 +648,7 @@ Search.prototype.verify = function(facelets) {
 }
 
 Search.prototype.phase1PreMoves = function(maxl, lm, cc) {
-	if (++this.work > this.workLimit) return 0;
+	if (++this.work > this.workLimit || (this.sol <= 16 && this.work >= 500000)) return 0;
 	this.preMoveLen = this.maxPreMoves - maxl;
 	if (this.preMoveLen == 0 || (0x36FB7 >> lm & 1) == 0) {
 		this.depth1 = this.length1 - this.preMoveLen;
@@ -656,10 +656,27 @@ Search.prototype.phase1PreMoves = function(maxl, lm, cc) {
 		this.phase1Cubie[0].init(cc.ca, cc.ea);
 		this.allowShorter = this.depth1 == MIN_FORWARD_DEPTH && this.preMoveLen != 0;
 
-		if (this.nodeUD[this.depth1 + 1].setWithPrun(cc, this.depth1) &&
-			this.phase1(this.nodeUD[this.depth1 + 1], this.depth1, -1) == 0) {
-			return 0;
-		}
+		const t=cc.getTwst(), f=cc.getFlip(), sl=cc.getSlice();
+        const key=suffixKey(edgeClass[sl*2048+f],t);
+        if (this.dominoDistances[key]<=this.depth1) {
+            if (this.depth1>=TAIL_DEPTH && this.sol-this.length1<=8 && !this.allowShorter) {
+                const n=this.preMoveLen;
+                const hit=this.finishInDomino(cc,this.depth1,this.sol-n,
+                    n ? this.preMoves[n-1] : -1,this.workLimit-this.work);
+                this.work+=hit.used;
+                if(hit.path) {
+                    this.moveSol=hit.path;
+                    for(let i=n-1;i>=0;i--) {
+                        const m=this.preMoves[i];
+                        this.appendSolMove(i===n-1 && hit.flip ? m+2-2*(m%3) : m);
+                    }
+                    this.sol=this.moveSol.length;
+                    this.moveSol=this.solutionToString();
+                    if(this.sol<=15)return 0;
+                }
+                if(this.work>=this.workLimit)return 0;
+            } else if(this.rawPhase1(t,f,sl,this.depth1,-6)===0)return 0;
+        }
 	}
 
 	if (maxl == 0 || this.preMoveLen + MIN_FORWARD_DEPTH >= this.length1) {
@@ -765,10 +782,10 @@ Search.prototype.initPhase2 = function(phase2Cubie) {
 	return 1;
 }
 const TAIL_DEPTH = 7;
-const HASH_BITS = 23;
+const HASH_BITS = 21;
 const FULL_TAIL_CODE = 18 ** TAIL_DEPTH;
 
-let bucketStarts, suffixKeys, suffixPaths, suffixFrames;
+let bucketStarts, bucketKeys, suffixKeys, suffixPaths, suffixFrames;
 let edgeClass, twistInFrame, rawTwist;
 
 // Canonicalize slice position and edge flip together. A quarter rotation about
@@ -824,7 +841,9 @@ function initEdgeClasses() {
 }
 
 function suffixBucket(key) {
-    return Math.imul(key ^ (key >>> 16), 0x9e3779b1) >>> (32 - HASH_BITS);
+    let slot = Math.imul(key ^ (key >>> 16), 0x9e3779b1) >>> (32 - HASH_BITS);
+    while (bucketKeys[slot] && bucketKeys[slot] !== key) slot = (slot+1) & ((1<<HASH_BITS)-1);
+    return slot;
 }
 
 function suffixKey(edge, twist) {
@@ -873,6 +892,7 @@ function initTails() {
         }
     }
     initEdgeClasses();
+    bucketKeys = new Uint32Array(1 << HASH_BITS);
     bucketStarts = new Uint32Array((1 << HASH_BITS) + 1);
 
     // Walk backwards from the subgroup. Fix the final turn to R and use the
@@ -889,13 +909,14 @@ function initTails() {
             suffixKeys[index] = key;
             suffixPaths[index] = path;
         } else {
+            bucketKeys[bucket]=key;
             ++bucketStarts[bucket];
         }
         if (depth === TAIL_DEPTH) return;
         for (let m = 0; m < 18; ++m) {
             if (depth === 0 && m !== Rx1) continue;
             const face = (m / 3) | 0;
-            if (face === lastFace || face === lastFace + 3) continue;
+            if (face === lastFace || (depth !== 1 && face === lastFace + 3)) continue;
             const inverse = 3 * face + 2 - m % 3;
             extend(moveTwist[twist * 18 + inverse], moveFlip[flip * 18 + inverse],
                 SliceMove[slice * 18 + inverse], face, path * 18 + m, depth + 1, fill);
@@ -924,7 +945,7 @@ Search.prototype.finishPhase1 = function(twist, flip, slice, lastAxis) {
     const stop = bucketStarts[bucket + 1];
     for (let i = bucketStarts[bucket]; i < stop; ++i) {
         if (++this.work > this.workLimit) return 0;
-        if (suffixKeys[i] !== key) continue;
+
         let code = suffixPaths[i];
         if (!this.allowShorter && code < FULL_TAIL_CODE) continue;
 
@@ -949,6 +970,28 @@ Search.prototype.finishPhase1 = function(twist, flip, slice, lastAxis) {
     return 1;
 }
 
+// The same joint twist/flip/slice distance used by the WASM polisher can
+// prune the initial search before it enumerates any seven-turn suffixes.
+Search.prototype.rawPhase1 = function(twist,flip,slice,left,lastFace) {
+    if (++this.work>this.workLimit) return 0;
+    if (left===TAIL_DEPTH) return this.finishPhase1(twist,flip,slice,lastFace*3);
+    if (left===0) return this.initPhase2Pre();
+    const level=this.depth1-left;
+    for (let face=0;face<6;face++) {
+        if(face===lastFace || face===lastFace-3) continue;
+        for(let power=0;power<3;power++) {
+            const m=face*3+power;
+            const t=moveTwist[twist*18+m], f=moveFlip[flip*18+m], sl=SliceMove[slice*18+m];
+            const h=this.dominoDistances[suffixKey(edgeClass[sl*2048+f],t)];
+            if(h>left)break;
+            if(h===left)continue;
+            this.move[level]=m;
+            this.valid1=Math.min(this.valid1,level);
+            if(this.rawPhase1(t,f,sl,left-1,face)===0)return 0;
+        }
+    }
+    return 1;
+}
 Search.prototype.phase1 = function(node, maxl, lm) {
 	if (++this.work > this.workLimit) return 0;
 	if (maxl === TAIL_DEPTH) return this.finishPhase1(rawTwist[node.twst], FlipS2RF[node.flip], node.slice, lm);
@@ -1493,7 +1536,7 @@ export function searchGeometry() {
   return {slices, moveCube};
 }
 export function tailTables() {
-  return {bucketStarts,suffixKeys,suffixPaths,suffixFrames,SymMove,SymMult,SymMultInv,moveCube};
+  return {bucketStarts,bucketKeys,suffixKeys,suffixPaths,suffixFrames,SymMove,SymMult,SymMultInv,moveCube};
 }
 export function leftTurn(m,c) {
   const out=new CubieCube();
